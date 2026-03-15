@@ -6,6 +6,94 @@ const cors = require('cors');
 // Настройки
 const PORT = process.env.PORT || 3000;
 
+
+// Конфиг для Payments Apps API — ЗАМЕНИ на реальные значения
+const PAYMENTS_API_VERSION = '2026-01'; // должен совпадать с api_version в shopify.extension.toml
+
+// TODO: подставь реальные значения или подгружай из ENV
+const SHOP_DOMAIN = process.env.SHOP_DOMAIN || 'tbi-plus-dev-store.myshopify.com';
+let PAYMENTS_ACCESS_TOKEN = process.env.PAYMENTS_ACCESS_TOKEN || 'shpua_4781e5fee9386593cd80b9f0fe094eee';
+
+
+async function callPaymentsAppsAPI({ shopDomain, accessToken, query, variables }) {
+  const url = `https://${shopDomain}/payments_apps/api/${PAYMENTS_API_VERSION}/graphql.json`;
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Shopify-Access-Token': accessToken
+    },
+    body: JSON.stringify({
+      query,
+      variables
+    })
+  });
+
+  const json = await response.json();
+
+  if (!response.ok) {
+    console.error('Payments Apps API HTTP error:', response.status, json);
+    throw new Error(`Payments Apps API HTTP error: ${response.status}`);
+  }
+
+  if (json.errors) {
+    console.error('Payments Apps API GraphQL errors:', json.errors);
+    throw new Error('Payments Apps API GraphQL errors');
+  }
+
+  return json.data;
+}
+
+const PAYMENT_SESSION_RESOLVE_MUTATION = `
+  mutation PaymentSessionResolve($id: ID!) {
+    paymentSessionResolve(id: $id) {
+      paymentSession {
+        id
+        state {
+          ... on PaymentSessionStateResolved {
+            code
+          }
+        }
+        nextAction {
+          action
+          context {
+            ... on PaymentSessionActionsRedirect {
+              redirectUrl
+            }
+          }
+        }
+        authorizationExpiresAt
+        pendingExpiresAt
+      }
+      userErrors {
+        field
+        message
+      }
+    }
+  }
+`;
+
+const PAYMENT_SESSION_REJECT_MUTATION = `
+  mutation PaymentSessionReject($id: ID!, $reason: PaymentSessionRejectionReasonInput!) {
+    paymentSessionReject(id: $id, reason: $reason) {
+      paymentSession {
+        id
+        state {
+          ... on PaymentSessionStateRejected {
+            code
+            reason
+          }
+        }
+      }
+      userErrors {
+        field
+        message
+      }
+    }
+  }
+`;
+
 const app = express();
 
 // In-memory "база данных" для мока
@@ -117,7 +205,7 @@ app.get('/bank', (req, res) => {
  *    - если есть returnUrl → туда (обратно в Shopify),
  *    - иначе (для локального теста) → на /thank-you.
  */
-app.post('/bank/approve', (req, res) => {
+app.post('/bank/approve', async (req, res) => {
   const { sessionId, returnUrl } = req.body;
   console.log('=== [bank] APPROVE for sessionId:', sessionId, 'returnUrl:', returnUrl);
 
@@ -125,7 +213,7 @@ app.post('/bank/approve', (req, res) => {
     return res.status(400).send('sessionId is required');
   }
 
-  // Обновляем/создаём сессию в "БД"
+  // 1. Обновляем/создаём сессию в нашей "БД"
   const session = db.paymentSessions[sessionId] || {
     sessionId,
     amount: '100.00',
@@ -135,22 +223,45 @@ app.post('/bank/approve', (req, res) => {
 
   session.status = 'APPROVED';
   session.creditApprovedAt = new Date().toISOString();
-  session.moneyTransferred = true; // имитация перевода денег
+  session.moneyTransferred = true;
 
   db.paymentSessions[sessionId] = session;
 
-  // TODO: сюда позже добавим реальный вызов Payments Apps API:
-  //       paymentSessionResolve / paymentSessionCharge
+  // 2. ВЫЗОВ Payments Apps API: paymentSessionResolve
+  try {
+    // ВАЖНО: sessionId здесь должен быть GID payment session из Shopify
+    const data = await callPaymentsAppsAPI({
+      shopDomain: SHOP_DOMAIN,
+      accessToken: PAYMENTS_ACCESS_TOKEN,
+      query: PAYMENT_SESSION_RESOLVE_MUTATION,
+      variables: {
+        id: sessionId
+      }
+    });
 
-  // Редиректим покупателя обратно
+    const result = data.paymentSessionResolve;
+    if (result.userErrors && result.userErrors.length > 0) {
+      console.error('paymentSessionResolve userErrors:', result.userErrors);
+      // Для простоты вернём 500 и текст, в реале можно показать красивую страницу
+      return res.status(500).send('Error resolving payment session: ' + JSON.stringify(result.userErrors));
+    }
+
+    console.log('paymentSessionResolve OK:', result.paymentSession?.state);
+
+  } catch (err) {
+    console.error('Error calling paymentSessionResolve:', err);
+    // В реальной жизни — аккуратнее обрабатывать и показывать понятный экран
+    return res.status(500).send('Internal error while resolving payment session');
+  }
+
+  // 3. Редиректим покупателя обратно
   if (returnUrl) {
-    // В реальной интеграции сюда Shopify ожидает вернуться
     return res.redirect(returnUrl);
   } else {
-    // Для локального теста
     return res.redirect(`/thank-you?sessionId=${encodeURIComponent(sessionId)}`);
   }
 });
+
 
 /**
  * БАНК: отказать в кредите
@@ -161,7 +272,7 @@ app.post('/bank/approve', (req, res) => {
  *    - если есть returnUrl → туда,
  *    - иначе (для локального теста) → на /payment-failed.
  */
-app.post('/bank/reject', (req, res) => {
+app.post('/bank/reject', async (req, res) => {
   const { sessionId, returnUrl } = req.body;
   console.log('=== [bank] REJECT for sessionId:', sessionId, 'returnUrl:', returnUrl);
 
@@ -180,8 +291,37 @@ app.post('/bank/reject', (req, res) => {
   session.creditRejectedAt = new Date().toISOString();
   db.paymentSessions[sessionId] = session;
 
-  // TODO: сюда позже добавим реальный вызов Payments Apps API:
-  //       paymentSessionReject
+  // ВЫЗОВ Payments Apps API: paymentSessionReject
+  try {
+    const reason = {
+      // code должен быть значением enum PaymentSessionStateRejectedReason
+      // Для примера используем GENERIC: проверь точное имя в доках / GraphQL schema
+      code: 'PROCESSING_ERROR',
+      merchantMessage: 'Credit application was rejected by the bank.'
+    };
+
+    const data = await callPaymentsAppsAPI({
+      shopDomain: SHOP_DOMAIN,
+      accessToken: PAYMENTS_ACCESS_TOKEN,
+      query: PAYMENT_SESSION_REJECT_MUTATION,
+      variables: {
+        id: sessionId,
+        reason
+      }
+    });
+
+    const result = data.paymentSessionReject;
+    if (result.userErrors && result.userErrors.length > 0) {
+      console.error('paymentSessionReject userErrors:', result.userErrors);
+      return res.status(500).send('Error rejecting payment session: ' + JSON.stringify(result.userErrors));
+    }
+
+    console.log('paymentSessionReject OK:', result.paymentSession?.state);
+
+  } catch (err) {
+    console.error('Error calling paymentSessionReject:', err);
+    return res.status(500).send('Internal error while rejecting payment session');
+  }
 
   if (returnUrl) {
     return res.redirect(returnUrl);
@@ -206,38 +346,53 @@ app.post('/bank/reject', (req, res) => {
 
 
 
-/**
- * MOCK: payment_session_url
- *
- * Shopify будет слать сюда POST, когда покупатель выберет твой способ оплаты.
- * Ожидаем, что в теле будет хотя бы sessionId (для мока).
- */
+
 app.post('/payments/session', (req, res) => {
   console.log('=== [payment_session_url] /payments/session called ===');
   console.log('Headers:', req.headers);
   console.log('Body:', JSON.stringify(req.body, null, 2));
 
-  const { sessionId, amount, currency, ...rest } = req.body;
+  const body = req.body;
 
-  if (!sessionId) {
-    // В реальности тут можно возвращать ошибку, но для мока просто подсветим проблему
-    console.warn('No sessionId in /payments/session body');
-  }
+  const sessionId =
+    body.gid ||
+    body.id ||
+    body.session_id ||
+    `session_${Date.now()}`;
+    
 
-  // Сохраняем "payment session" в памяти
-  db.paymentSessions[sessionId || `session_${Date.now()}`] = {
-    sessionId: sessionId || `session_${Date.now()}`,
+  const amount = body.amount?.amount || body.amount || '0.00';
+  const currency = body.amount?.currency || body.currency || 'USD';
+
+  // Можно попробовать вытащить cancel_url как returnUrl (если есть)
+  const returnUrlFromBody = body.cancel_url || body.cancelUrl || '';
+
+  // Сохраняем payment session в нашей in-memory "БД"
+  db.paymentSessions[sessionId] = {
+    sessionId,
     amount,
     currency,
-    status: 'CREATED', // наш внутренний статус
-    raw: req.body,
+    status: 'CREATED',
+    raw: body,
     createdAt: new Date().toISOString()
   };
 
+  // Строим URL страницы банка
+  // Здесь используем внешний URL твоего приложения (домен/туннель, который ты дал в настройках extension)
+  const appBaseUrl = process.env.APP_BASE_URL || 'https://unpeevishly-sniffiest-lacey.ngrok-free.dev'; // ЗАМЕНИ на реальный
+  const bankUrl = new URL('/bank', appBaseUrl);
+  bankUrl.searchParams.set('sessionId', sessionId);
+
+  // Если хочешь уже сейчас передавать returnUrl:
+  if (returnUrlFromBody) {
+    bankUrl.searchParams.set('returnUrl', returnUrlFromBody);
+  }
+
+  console.log('Responding with redirect_url:', bankUrl.toString());
+
+  // ВАЖНО: Shopify ждёт 2xx и JSON с redirect_url
   res.status(200).json({
-    ok: true,
-    message: 'Mock payment session received and stored',
-    storedSessionId: sessionId || `session_${Date.now()}`
+    redirect_url: bankUrl.toString()
   });
 });
 
@@ -290,7 +445,6 @@ app.post('/payments/capture', (req, res) => {
     createdAt: new Date().toISOString()
   });
 
-  // Обновим статус сессии у нас в "БД" (если есть)
   if (sessionId && db.paymentSessions[sessionId]) {
     db.paymentSessions[sessionId].status = 'CAPTURED';
   }
@@ -336,6 +490,7 @@ app.post('/payments/void', (req, res) => {
  * Дополнительный mock endpoint для "reject" (отказ по платёжной сессии).
  * Это не обязательный URL конфигурации extension, просто удобная заглушка.
  */
+
 app.post('/payments/reject', (req, res) => {
   console.log('=== [reject_mock] /payments/reject called ===');
   console.log('Headers:', req.headers);
@@ -360,7 +515,19 @@ app.post('/payments/reject', (req, res) => {
   });
 });
 
-// Запуск сервера
+
+app.post('/token', (req, res) => {
+  const { token, ...rest } = req.body;
+
+   console.log('=== token ===', token);
+   PAYMENTS_ACCESS_TOKEN = token
+  res.status(200).json({
+    ok: true,
+    message: 'token stored'
+  });
+});
+
+
 app.listen(PORT, () => {
   console.log(`Shopify Payments Mock Server listening on port ${PORT}`);
 });

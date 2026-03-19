@@ -1,16 +1,12 @@
-// server.js
 const express = require('express');
 const morgan = require('morgan');
 const cors = require('cors');
 
-// Настройки
 const PORT = process.env.PORT || 3000;
 
 
-// Конфиг для Payments Apps API — ЗАМЕНИ на реальные значения
-const PAYMENTS_API_VERSION = '2026-01'; // должен совпадать с api_version в shopify.extension.toml
+const PAYMENTS_API_VERSION = '2026-01';
 
-// TODO: подставь реальные значения или подгружай из ENV
 const SHOP_DOMAIN = process.env.SHOP_DOMAIN || 'tbi-plus-dev-store.myshopify.com';
 let PAYMENTS_ACCESS_TOKEN = process.env.PAYMENTS_ACCESS_TOKEN || 'shpua_4781e5fee9386593cd80b9f0fe094eee';
 
@@ -96,29 +92,25 @@ const PAYMENT_SESSION_REJECT_MUTATION = `
 
 const app = express();
 
-// In-memory "база данных" для мока
 const db = {
-  paymentSessions: {}, // { [sessionId]: { ...data } }
-  refunds: [],         // список всех refund-запросов
-  captures: [],        // список всех capture-запросов
-  voids: [],           // список всех void-запросов
-  rejects: []          // список всех reject-запросов
+  paymentSessions: {}, 
+  refunds: [],    
+  captures: [],  
+  voids: [],          
+  rejects: []         
 };
 
-// Мидлвары
+
 app.use(morgan('dev'));
 app.use(cors());
-
-
 app.use(express.json());
-app.use(express.urlencoded({ extended: true })); // нужно для POST-форм
+app.use(express.urlencoded({ extended: true }));
 
-// Простая проверка, что сервер жив
+
 app.get('/', (req, res) => {
   res.send('Shopify Payments Mock Server is running');
 });
 
-// Дополнительный endpoint, чтобы из браузера увидеть текущее состояние "БД"
 app.get('/debug/state', (req, res) => {
   res.json(db);
 });
@@ -128,92 +120,15 @@ app.get('/debug/state', (req, res) => {
 
 
 
-
-
-
-
-
-
-
-/**
- * БАНК: страница оформления кредита
- *
- * Shopify будет редиректить покупателя на этот URL, когда тот выберет ваш метод оплаты.
- * Ожидаем в query:
- * - sessionId  (ID payment session, который вы сохранили в db.paymentSessions)
- * - returnUrl  (URL в Shopify, куда нужно вернуть покупателя после завершения)
- *
- * Пример:
- *   https://your-app.com/bank?sessionId=sess_123&returnUrl=https%3A%2F%2Fshop.myshopify.com%2F...
- */
-app.get('/bank', (req, res) => {
-  const { sessionId, returnUrl } = req.query;
-
-  if (!sessionId) {
-    return res.status(400).send('Missing required query parameter: sessionId');
-  }
-
-  const session = db.paymentSessions[sessionId];
-  const amount = session?.amount || '100.00';
-  const currency = session?.currency || 'USD';
-
-  res.send(`
-    <html>
-      <head>
-        <title>Банк - Оформление кредита</title>
-      </head>
-      <body>
-        <h1>Банк: оформление кредита</h1>
-
-        <p>Session ID: <strong>${sessionId}</strong></p>
-        <p>Сумма кредита: <strong>${amount} ${currency}</strong></p>
-
-        ${
-          returnUrl
-            ? `<p>После завершения мы вернём вас обратно в Shopify по адресу:<br/><code>${returnUrl}</code></p>`
-            : `<p><strong>ВНИМАНИЕ:</strong> returnUrl не передан. Для теста мы будем редиректить на локальные /thank-you или /payment-failed.</p>`
-        }
-
-        <p>Предполагаем, что мерчант уже зарегистрирован в банке, а здесь мы оформляем кредит покупателю.</p>
-
-        <form action="/bank/approve" method="POST" style="margin-bottom: 1em;">
-          <input type="hidden" name="sessionId" value="${sessionId}" />
-          <input type="hidden" name="returnUrl" value="${returnUrl || ''}" />
-          <button type="submit">Одобрить кредит и провести оплату</button>
-        </form>
-
-        <form action="/bank/reject" method="POST">
-          <input type="hidden" name="sessionId" value="${sessionId}" />
-          <input type="hidden" name="returnUrl" value="${returnUrl || ''}" />
-          <button type="submit">Отказать в кредите</button>
-        </form>
-
-        <p><a href="/debug/state" target="_blank">Посмотреть debug state</a></p>
-      </body>
-    </html>
-  `);
-});
-
-/**
- * БАНК: одобрить кредит
- *
- * Здесь мы:
- * 1) Обновляем статус payment session у нас.
- * 2) "Симулируем" перевод денег.
- * 3) (ПОЗЖЕ) вызовем Payments Apps API (paymentSessionResolve/Charge).
- * 4) Редиректим покупателя:
- *    - если есть returnUrl → туда (обратно в Shopify),
- *    - иначе (для локального теста) → на /thank-you.
- */
+// JUST FOR TEST FOR MY CUSTOM BANK PAGE AFTER APPROVE
 app.post('/bank/approve', async (req, res) => {
   const { sessionId, returnUrl } = req.body;
-  console.log('=== [bank] APPROVE for sessionId:', sessionId, 'returnUrl:', returnUrl);
+
 
   if (!sessionId) {
     return res.status(400).send('sessionId is required');
   }
 
-  // 1. Обновляем/создаём сессию в нашей "БД"
   const session = db.paymentSessions[sessionId] || {
     sessionId,
     amount: '100.00',
@@ -227,9 +142,7 @@ app.post('/bank/approve', async (req, res) => {
 
   db.paymentSessions[sessionId] = session;
 
-  // 2. ВЫЗОВ Payments Apps API: paymentSessionResolve
   try {
-    // ВАЖНО: sessionId здесь должен быть GID payment session из Shopify
     const data = await callPaymentsAppsAPI({
       shopDomain: SHOP_DOMAIN,
       accessToken: PAYMENTS_ACCESS_TOKEN,
@@ -242,7 +155,6 @@ app.post('/bank/approve', async (req, res) => {
     const result = data.paymentSessionResolve;
     if (result.userErrors && result.userErrors.length > 0) {
       console.error('paymentSessionResolve userErrors:', result.userErrors);
-      // Для простоты вернём 500 и текст, в реале можно показать красивую страницу
       return res.status(500).send('Error resolving payment session: ' + JSON.stringify(result.userErrors));
     }
 
@@ -250,11 +162,9 @@ app.post('/bank/approve', async (req, res) => {
 
   } catch (err) {
     console.error('Error calling paymentSessionResolve:', err);
-    // В реальной жизни — аккуратнее обрабатывать и показывать понятный экран
     return res.status(500).send('Internal error while resolving payment session');
   }
 
-  // 3. Редиректим покупателя обратно
   if (returnUrl) {
     return res.redirect(returnUrl);
   } else {
@@ -263,18 +173,9 @@ app.post('/bank/approve', async (req, res) => {
 });
 
 
-/**
- * БАНК: отказать в кредите
- *
- * 1) Обновляем статус payment session у нас.
- * 2) (ПОЗЖЕ) вызовем Payments Apps API (paymentSessionReject).
- * 3) Редиректим покупателя:
- *    - если есть returnUrl → туда,
- *    - иначе (для локального теста) → на /payment-failed.
- */
+// JUST FOR TEST IN MY CUSTOM BANK PAGE AFTER REJECT 
 app.post('/bank/reject', async (req, res) => {
   const { sessionId, returnUrl } = req.body;
-  console.log('=== [bank] REJECT for sessionId:', sessionId, 'returnUrl:', returnUrl);
 
   if (!sessionId) {
     return res.status(400).send('sessionId is required');
@@ -291,11 +192,10 @@ app.post('/bank/reject', async (req, res) => {
   session.creditRejectedAt = new Date().toISOString();
   db.paymentSessions[sessionId] = session;
 
-  // ВЫЗОВ Payments Apps API: paymentSessionReject
+
   try {
     const reason = {
-      // code должен быть значением enum PaymentSessionStateRejectedReason
-      // Для примера используем GENERIC: проверь точное имя в доках / GraphQL schema
+  
       code: 'PROCESSING_ERROR',
       merchantMessage: 'Credit application was rejected by the bank.'
     };
@@ -312,11 +212,9 @@ app.post('/bank/reject', async (req, res) => {
 
     const result = data.paymentSessionReject;
     if (result.userErrors && result.userErrors.length > 0) {
-      console.error('paymentSessionReject userErrors:', result.userErrors);
       return res.status(500).send('Error rejecting payment session: ' + JSON.stringify(result.userErrors));
     }
 
-    console.log('paymentSessionReject OK:', result.paymentSession?.state);
 
   } catch (err) {
     console.error('Error calling paymentSessionReject:', err);
@@ -340,16 +238,9 @@ app.post('/bank/reject', async (req, res) => {
 
 
 
-
-
-
-
-
-
-
+// THIS IS MAIN REQUIRED URL THAT PROVIDED IN SHOPIFY EXTENSION TOML FILE , THIS URL INVOKE AFTER CHEKCKOUT COPMLITION IF YOU SELECT CUSTOM PAYMENT METHOD
 app.post('/payments/session', (req, res) => {
   console.log('=== [payment_session_url] /payments/session called ===');
-  console.log('Headers:', req.headers);
   console.log('Body:', JSON.stringify(req.body, null, 2));
 
   const body = req.body;
@@ -364,10 +255,9 @@ app.post('/payments/session', (req, res) => {
   const amount = body.amount?.amount || body.amount || '0.00';
   const currency = body.amount?.currency || body.currency || 'USD';
 
-  // Можно попробовать вытащить cancel_url как returnUrl (если есть)
+
   const returnUrlFromBody = body.cancel_url || body.cancelUrl || '';
 
-  // Сохраняем payment session в нашей in-memory "БД"
   db.paymentSessions[sessionId] = {
     sessionId,
     amount,
@@ -377,33 +267,24 @@ app.post('/payments/session', (req, res) => {
     createdAt: new Date().toISOString()
   };
 
-  // Строим URL страницы банка
-  // Здесь используем внешний URL твоего приложения (домен/туннель, который ты дал в настройках extension)
-  const appBaseUrl = process.env.APP_BASE_URL || 'https://unpeevishly-sniffiest-lacey.ngrok-free.dev'; // ЗАМЕНИ на реальный
+
+  const appBaseUrl = process.env.APP_BASE_URL || 'https://unpeevishly-sniffiest-lacey.ngrok-free.dev'; // I USING NGROK TO PROVIDE TEST BANK URL NED CHANGE THIS LATER
   const bankUrl = new URL('/bank', appBaseUrl);
   bankUrl.searchParams.set('sessionId', sessionId);
 
-  // Если хочешь уже сейчас передавать returnUrl:
+
   if (returnUrlFromBody) {
     bankUrl.searchParams.set('returnUrl', returnUrlFromBody);
   }
 
-  console.log('Responding with redirect_url:', bankUrl.toString());
-
-  // ВАЖНО: Shopify ждёт 2xx и JSON с redirect_url
   res.status(200).json({
-    redirect_url: bankUrl.toString()
+    redirect_url: bankUrl.toString() //  THIS IS MAIN REDIRECT URL THAT INVOKE IN CHECKOUT AFTER CHECKOUT COMPLITION
   });
 });
 
-/**
- * MOCK: refund_session_url
- *
- * Shopify будет слать сюда POST, когда мерчант делает возврат в админке.
- */
+// REFUND URL THAT PROVIDED IN SHOPIFY EXT TOML FILE
 app.post('/payments/refund', (req, res) => {
   console.log('=== [refund_session_url] /payments/refund called ===');
-  console.log('Headers:', req.headers);
   console.log('Body:', JSON.stringify(req.body, null, 2));
 
   const { sessionId, refundId, amount, currency, ...rest } = req.body;
@@ -417,6 +298,7 @@ app.post('/payments/refund', (req, res) => {
     createdAt: new Date().toISOString()
   });
 
+
   res.status(200).json({
     ok: true,
     message: 'Mock refund received',
@@ -424,11 +306,8 @@ app.post('/payments/refund', (req, res) => {
   });
 });
 
-/**
- * MOCK: capture_session_url
- *
- * Shopify будет слать сюда POST, когда мерчант делает capture (списание по авторизации).
- */
+
+// FOR TEST - NOT PLANNING TO USE IN PROD  - URL PROVIDED IN SHOPIFY APP EXTENSION TOML
 app.post('/payments/capture', (req, res) => {
   console.log('=== [capture_session_url] /payments/capture called ===');
   console.log('Headers:', req.headers);
@@ -456,11 +335,7 @@ app.post('/payments/capture', (req, res) => {
   });
 });
 
-/**
- * MOCK: void_session_url
- *
- * Shopify будет слать сюда POST, когда мерчант делает void (отмена авторизации).
- */
+// FOR TEST - NOT PLANNING TO USE IN PROD
 app.post('/payments/void', (req, res) => {
   console.log('=== [void_session_url] /payments/void called ===');
   console.log('Headers:', req.headers);
@@ -486,14 +361,10 @@ app.post('/payments/void', (req, res) => {
   });
 });
 
-/**
- * Дополнительный mock endpoint для "reject" (отказ по платёжной сессии).
- * Это не обязательный URL конфигурации extension, просто удобная заглушка.
- */
 
+// FOR TEST ONLY
 app.post('/payments/reject', (req, res) => {
   console.log('=== [reject_mock] /payments/reject called ===');
-  console.log('Headers:', req.headers);
   console.log('Body:', JSON.stringify(req.body, null, 2));
 
   const { sessionId, reason, ...rest } = req.body;
@@ -515,10 +386,9 @@ app.post('/payments/reject', (req, res) => {
   });
 });
 
-
+// TEMP ENDPOINTS - JUST FOR TEST SERVER (NEED REPLACE STORING ALL DATA TO REAL DB)
 app.post('/token', (req, res) => {
   const { token, ...rest } = req.body;
-
    console.log('=== token ===', token);
    PAYMENTS_ACCESS_TOKEN = token
   res.status(200).json({
@@ -527,6 +397,293 @@ app.post('/token', (req, res) => {
   });
 });
 
+
+// FAKE BANK ROUTE -- NEED FOR TESTING ONLY
+app.get('/bank', (req, res) => {
+  const { sessionId, returnUrl } = req.query;
+
+  if (!sessionId) {
+    return res.status(400).send('Missing required query parameter: sessionId');
+  }
+
+  const session = db.paymentSessions[sessionId];
+  const amount = session?.amount || '100.00';
+  const currency = session?.currency || 'USD';
+
+  const fakeFullName = "Ivanov Ivan Ivanovich";
+  const fakePhone = "+7 (9XX) XXX-XX-XX";
+
+  res.send(`
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="UTF-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+      <title>Loan Application — Bank</title>
+      <link rel="preconnect" href="https://fonts.googleapis.com">
+      <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+      <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+      <style>
+        :root {
+          --primary: #1e40af;
+          --primary-dark: #1e3a8a;
+          --accent: #10b981;
+          --danger: #ef4444;
+          --bg: #f8fafc;
+          --card-bg: #ffffff;
+          --text: #0f172a;
+          --text-secondary: #475569;
+          --border: #e2e8f0;
+          --radius: 16px;
+          --shadow: 0 10px 30px rgba(0,0,0,0.06);
+        }
+
+        * { margin:0; padding:0; box-sizing:border-box; }
+
+        body {
+          font-family: 'Inter', system-ui, sans-serif;
+          background: var(--bg);
+          color: var(--text);
+          line-height: 1.55;
+          min-height: 100vh;
+        }
+
+        .header {
+          background: white;
+          border-bottom: 1px solid var(--border);
+          padding: 16px 5%;
+          position: sticky;
+          top: 0;
+          z-index: 100;
+          box-shadow: 0 2px 10px rgba(0,0,0,0.04);
+        }
+
+        .header-inner {
+          max-width: 1200px;
+          margin: 0 auto;
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+        }
+
+        .logo {
+          font-size: 1.5rem;
+          font-weight: 700;
+          color: var(--primary);
+        }
+
+        .main {
+          max-width: 1000px;
+          margin: 40px auto;
+          padding: 0 20px;
+        }
+
+        .card {
+          background: var(--card-bg);
+          border-radius: var(--radius);
+          box-shadow: var(--shadow);
+          overflow: hidden;
+          border: 1px solid var(--border);
+        }
+
+        .card-header {
+          background: linear-gradient(135deg, var(--primary) 0%, var(--primary-dark) 100%);
+          color: white;
+          padding: 32px 40px;
+          text-align: center;
+        }
+
+        .card-header h1 {
+          font-size: 2.1rem;
+          font-weight: 600;
+          margin-bottom: 8px;
+        }
+
+        .card-header p {
+          font-size: 1.1rem;
+          opacity: 0.95;
+        }
+
+        .card-body {
+          padding: 40px;
+        }
+
+        .summary {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 24px 40px;
+          margin-bottom: 40px;
+          padding: 28px;
+          background: #f1f5f9;
+          border-radius: 12px;
+        }
+
+        .summary-item {
+          display: flex;
+          flex-direction: column;
+        }
+
+        .summary-item label {
+          font-size: 0.95rem;
+          color: var(--text-secondary);
+          margin-bottom: 6px;
+        }
+
+        .summary-item .value {
+          font-size: 1.4rem;
+          font-weight: 600;
+        }
+
+        .warning {
+          background: #fef3c7;
+          color: #92400e;
+          padding: 16px 20px;
+          border-radius: 10px;
+          margin: 24px 0;
+          border-left: 4px solid #f59e0b;
+          font-size: 0.98rem;
+        }
+
+        .actions {
+          display: flex;
+          gap: 20px;
+          flex-wrap: wrap;
+          justify-content: center;
+          margin-top: 48px;
+        }
+
+        .btn {
+          font-family: inherit;
+          font-size: 1.15rem;
+          font-weight: 600;
+          padding: 18px 48px;
+          border: none;
+          border-radius: 12px;
+          cursor: pointer;
+          transition: all 0.25s ease;
+          min-width: 260px;
+        }
+
+        .btn-approve {
+          background: var(--accent);
+          color: white;
+        }
+
+        .btn-approve:hover {
+          background: #059669;
+          transform: translateY(-2px);
+          box-shadow: 0 8px 24px rgba(16,185,129,0.35);
+        }
+
+        .btn-reject {
+          background: white;
+          color: var(--danger);
+          border: 2px solid var(--danger);
+        }
+
+        .btn-reject:hover {
+          background: var(--danger);
+          color: white;
+        }
+
+        .security {
+          text-align: center;
+          margin-top: 48px;
+          color: var(--text-secondary);
+          font-size: 0.92rem;
+        }
+
+        .security strong {
+          color: var(--text);
+        }
+
+        @media (max-width: 768px) {
+          .summary { grid-template-columns: 1fr; gap: 20px; }
+          .card-body { padding: 28px; }
+          .actions { flex-direction: column; }
+        }
+      </style>
+    </head>
+    <body>
+
+      <header class="header">
+        <div class="header-inner">
+          <div class="logo">Bank</div>
+          <div>Secure connection</div>
+        </div>
+      </header>
+
+      <main class="main">
+        <div class="card">
+          <div class="card-header">
+            <h1>Loan Application</h1>
+            <p>Please review the details and make your decision</p>
+          </div>
+
+          <div class="card-body">
+            <div class="summary">
+              <div class="summary-item">
+                <label>Application Number / Session ID</label>
+                <div class="value">${sessionId}</div>
+              </div>
+              <div class="summary-item">
+                <label>Loan Amount</label>
+                <div class="value">${amount} ${currency}</div>
+              </div>
+              <div class="summary-item">
+                <label>Borrower</label>
+                <div class="value">${fakeFullName}</div>
+              </div>
+              <div class="summary-item">
+                <label>Phone</label>
+                <div class="value">${fakePhone}</div>
+              </div>
+            </div>
+
+            ${
+              returnUrl
+                ? `
+                  <p style="text-align:center; color:var(--text-secondary); margin:24px 0 8px;">
+                    After completion you will be redirected back to the store:
+                  </p>
+                  <div style="text-align:center; font-size:0.95rem; word-break:break-all; color:var(--primary);">
+                    ${returnUrl}
+                  </div>
+                `
+                : `
+                  <div class="warning">
+                    <strong>Test mode:</strong> returnUrl parameter is not specified.<br>
+                    After the action you will be redirected to /thank-you or /payment-failed
+                  </div>
+                `
+            }
+
+            <div class="actions">
+              <form action="/bank/approve" method="POST">
+                <input type="hidden" name="sessionId" value="${sessionId}" />
+                <input type="hidden" name="returnUrl" value="${returnUrl || ''}" />
+                <button type="submit" class="btn btn-approve">Approve loan and pay</button>
+              </form>
+
+              <form action="/bank/reject" method="POST">
+                <input type="hidden" name="sessionId" value="${sessionId}" />
+                <input type="hidden" name="returnUrl" value="${returnUrl || ''}" />
+                <button type="submit" class="btn btn-reject">Decline</button>
+              </form>
+            </div>
+
+            <div class="security">
+              <strong>We guarantee security</strong><br>
+              All data is protected with encryption. Compliant with PCI DSS standards.
+            </div>
+          </div>
+        </div>
+      </main>
+
+    </body>
+    </html>
+  `);
+});
 
 app.listen(PORT, () => {
   console.log(`Shopify Payments Mock Server listening on port ${PORT}`);

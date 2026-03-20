@@ -1,3 +1,5 @@
+require('dotenv').config();
+
 const express = require('express');
 const morgan = require('morgan');
 const cors = require('cors');
@@ -8,7 +10,7 @@ const PORT = process.env.PORT || 3000;
 const PAYMENTS_API_VERSION = '2026-01';
 
 const SHOP_DOMAIN = process.env.SHOP_DOMAIN || 'tbi-plus-dev-store.myshopify.com';
-let PAYMENTS_ACCESS_TOKEN = process.env.PAYMENTS_ACCESS_TOKEN || 'shpua_4781e5fee9386593cd80b9f0fe094eee';
+let PAYMENTS_ACCESS_TOKEN = process.env.PAYMENTS_ACCESS_TOKEN || 'shpua_687b7be54bf77412b09f07e07517d366';
 
 
 async function callPaymentsAppsAPI({ shopDomain, accessToken, query, variables }) {
@@ -241,8 +243,7 @@ app.post('/bank/reject', async (req, res) => {
 // THIS IS MAIN REQUIRED URL THAT PROVIDED IN SHOPIFY EXTENSION TOML FILE , THIS URL INVOKE AFTER CHEKCKOUT COPMLITION IF YOU SELECT CUSTOM PAYMENT METHOD
 app.post('/payments/session', (req, res) => {
   console.log('=== [payment_session_url] /payments/session called ===');
-  console.log('Body:', JSON.stringify(req.body, null, 2));
-
+  // console.log('Body:', JSON.stringify(req.body, null, 2));
   const body = req.body;
 
   const sessionId =
@@ -268,7 +269,7 @@ app.post('/payments/session', (req, res) => {
   };
 
 
-  const appBaseUrl = process.env.APP_BASE_URL || 'https://unpeevishly-sniffiest-lacey.ngrok-free.dev'; // I USING NGROK TO PROVIDE TEST BANK URL NED CHANGE THIS LATER
+  const appBaseUrl = process.env.APP_BASE_URL; // I USING NGROK TO PROVIDE TEST BANK URL NED CHANGE THIS LATER
   const bankUrl = new URL('/bank', appBaseUrl);
   bankUrl.searchParams.set('sessionId', sessionId);
 
@@ -362,6 +363,8 @@ app.post('/payments/void', (req, res) => {
 });
 
 
+
+
 // FOR TEST ONLY
 app.post('/payments/reject', (req, res) => {
   console.log('=== [reject_mock] /payments/reject called ===');
@@ -396,6 +399,12 @@ app.post('/token', (req, res) => {
     message: 'token stored'
   });
 });
+
+
+
+
+
+
 
 
 // FAKE BANK ROUTE -- NEED FOR TESTING ONLY
